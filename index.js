@@ -158,17 +158,11 @@ function scan(state) {
     const covered = new Uint8Array(n);
     let pairCount = 0, coveredCount = 0;
 
-    // disjoint-set forest over circles (union by size + path halving, see dsuFind/dsuUnion).
+    // disjoint-set forest over circles (path halving, see dsuFind/dsuUnion).
     // Each proper pair unions its two endpoints; roots partition active circles into components.
     const parent = new Int32Array(n);
-    const setSize = new Int32Array(n);
-    for (let i = 0; i < n; i++) { parent[i] = i; setSize[i] = 1; }
+    for (let i = 0; i < n; i++) parent[i] = i;
 
-    // growable interleaved buffers: points (x, y, z) and pairs (i, j, baseId).
-    // pairCount doubles as the pair-write cursor.
-    let points = new Float64Array(1 << 16);
-    let pairs = new Int32Array(1 << 15);
-    let np = 0; // point count
 
     // The owner sweep walks the point tree inline: a conservative lng/lat box around the cap of radius 2ρᵢ
     // (reaching every j with ρᵢ + ρⱼ ≥ dist, since ρⱼ ≤ ρᵢ) prunes nodes trig-free, and each leaf is classified
@@ -256,6 +250,11 @@ function scan(state) {
         }
     }
 
+    // interleaved points (x, y, z) and pairs (i, j, baseId), sized for every candidate; pairCount is the cursor
+    const points = new Float64Array(3 * nc);
+    const pairs = new Int32Array(3 * (nc >> 1));
+    let np = 0; // point count
+
     for (let c = 0; c < nc; c += 2) {
         const i = cand[c], j = cand[c + 1]; // i is never engulfed after its own turn: larger circles come first
         if (covered[j]) continue;
@@ -285,9 +284,6 @@ function scan(state) {
         const mz = alpha * zi + beta * zj;
         const gx = gamma * nx, gy = gamma * ny, gz = gamma * nz;
 
-        if (np * 3 + 6 > points.length) points = grow64(points, points.length * 2);
-        if (pairCount * 3 + 3 > pairs.length) pairs = grow32(pairs, pairs.length * 2);
-
         // store the pair's two boundary points (p+ = baseId, p− = baseId + 1) and the pair
         const baseId = np, p = np * 3;
         points[p] = mx + gx; points[p + 1] = my + gy; points[p + 2] = mz + gz;
@@ -298,7 +294,7 @@ function scan(state) {
         pairs[q] = i; pairs[q + 1] = j; pairs[q + 2] = baseId;
         pairCount++;
 
-        dsuUnion(parent, setSize, i, j); // i and j fall in the same connected component
+        dsuUnion(parent, i, j); // i and j fall in the same connected component
     }
 
     // compact roots → dense component ids over active circles
@@ -333,11 +329,12 @@ function scan(state) {
  *   - engulfed (`covered`) circle → skipped
  *
  * @param {ReturnType<typeof build>} state
- * @param {{covered: Uint8Array, pairCount: number, points: Float64Array, pairs: Int32Array}} scanResult
+ * @param {{covered: Uint8Array, coveredCount: number, pairCount: number, points: Float64Array,
+ *   pairs: Int32Array}} scanResult
  */
 function arcs(state, scanResult) {
     const {n, lng, lat} = state;
-    const {covered, pairCount, points, pairs} = scanResult;
+    const {covered, coveredCount, pairCount, points, pairs} = scanResult;
 
     // Lay each circle's covered intervals out contiguously as (start, end) event pairs, tagged pointId << 1 |
     // isEnd. Orientation needs no geometry: with p± = mid ± γn and n = cᵢ × cⱼ, the CCW tangent of ∂i at its
@@ -356,13 +353,14 @@ function arcs(state, scanResult) {
         k = cursor[j]; evTag[k] = id; evTag[k + 1] = (id + 2) | 1; cursor[j] = k + 2;
     }
 
-    let cap = 1 << 12;
-    let arcCircle = new Int32Array(cap);
-    let arcThetaStart = new Float64Array(cap);
-    let arcThetaEnd = new Float64Array(cap);
-    let arcStartId = new Int32Array(cap);
-    let arcEndId = new Int32Array(cap);
-    let arcCount = 0, fullCount = 0;
+    // every arc either is a full circle or ends at a distinct interval start, so this many always suffice
+    const cap = (E >> 1) + n;
+    const arcCircle = new Int32Array(cap);
+    const arcThetaStart = new Float64Array(cap);
+    const arcThetaEnd = new Float64Array(cap);
+    const arcStartId = new Int32Array(cap);
+    const arcEndId = new Int32Array(cap);
+    let arcCount = 0;
 
     // local tangent frame of the current circle: east u, north v, u × v = c so increasing θ is CCW seen from
     // outside the sphere, θ = 0 → east. East is horizontal, so its z-component is identically 0.
@@ -374,11 +372,6 @@ function arcs(state, scanResult) {
     };
     /** @param {number} c @param {number} sId @param {number} eId */
     const pushArc = (c, sId, eId) => {
-        if (arcCount === cap) {
-            cap *= 2;
-            arcCircle = grow32(arcCircle, cap); arcStartId = grow32(arcStartId, cap); arcEndId = grow32(arcEndId, cap);
-            arcThetaStart = grow64(arcThetaStart, cap); arcThetaEnd = grow64(arcThetaEnd, cap);
-        }
         arcCircle[arcCount] = c;
         arcThetaStart[arcCount] = sId === -1 ? 0 : theta(sId);
         arcThetaEnd[arcCount] = sId === -1 ? TWO_PI : theta(eId);
@@ -391,7 +384,6 @@ function arcs(state, scanResult) {
 
         if (lo === hi) { // active, no proper neighbors → whole circle is one arc
             pushArc(c, -1, -1);
-            fullCount++;
             continue;
         }
 
@@ -440,11 +432,10 @@ function arcs(state, scanResult) {
 
     // planar arrangement bound: the union boundary has ≤ 6·active − 12 arcs (Euler, active ≥ 3).
     // Exceeding it means the arc sweep produced spurious arcs — an internal-consistency bug.
-    let active = 0;
-    for (let c = 0; c < n; c++) if (!covered[c]) active++;
+    const active = n - coveredCount;
     if (active >= 3 && arcCount > 6 * active - 12) throw new Error('Arc count exceeds the planar 6n−12 bound.');
 
-    return {arcCount, fullCount, arcCircle, arcThetaStart, arcThetaEnd, arcStartId, arcEndId};
+    return {arcCount, arcCircle, arcThetaStart, arcThetaEnd, arcStartId, arcEndId};
 }
 
 /**
@@ -545,14 +536,13 @@ function stitch(state, scanResult, arcResult) {
     };
 
     const visited = new Uint8Array(arcCount);
-    let consumed = 0;
 
     for (let k0 = 0; k0 < arcCount; k0++) {
         if (visited[k0]) continue;
         const comp = component[arcCircle[k0]];
 
         if (arcStartId[k0] === -1) { // full circle → standalone shell ring (whole cap)
-            visited[k0] = 1; consumed++;
+            visited[k0] = 1;
             const c = arcCircle[k0];
             fileRing([[lng[c], lat[c], r[c], 0, TWO_PI]], comp, TWO_PI * (1 - cosR[c]));
             continue;
@@ -560,10 +550,10 @@ function stitch(state, scanResult, arcResult) {
 
         /** @type {Ring} */ const ring = [];
         let area = 0;
-        let p0x = 0, p0y = 0, p0z = 0, havePoint0 = false;
+        const p0 = arcStartId[k0] * 3, p0x = points[p0], p0y = points[p0 + 1], p0z = points[p0 + 2];
         let k = k0;
         for (;;) {
-            visited[k] = 1; consumed++;
+            visited[k] = 1;
 
             const sp = arcStartId[k] * 3, ep = arcEndId[k] * 3;
             const ax = points[sp], ay = points[sp + 1], az = points[sp + 2];
@@ -579,11 +569,7 @@ function stitch(state, scanResult, arcResult) {
             area -= triExcess(cx[c], cy[c], cz[c], ax, ay, az, bx, by, bz);
 
             // geodesic polygon through endpoints, as a fan from the ring's first vertex
-            if (!havePoint0) {
-                p0x = ax; p0y = ay; p0z = az; havePoint0 = true;
-            } else {
-                area += triExcess(p0x, p0y, p0z, ax, ay, az, bx, by, bz);
-            }
+            if (k !== k0) area += triExcess(p0x, p0y, p0z, ax, ay, az, bx, by, bz);
 
             const next = arcByStartId[arcEndId[k]];
             if (next === k0) break; // ring closed
@@ -594,8 +580,6 @@ function stitch(state, scanResult, arcResult) {
         }
         fileRing(ring, comp, area);
     }
-
-    if (consumed !== arcCount) throw new Error('Not every arc was consumed exactly once while stitching rings.');
 
     /** @type {Topology} */ const topology = [];
     for (let comp = 0; comp < componentCount; comp++) {
@@ -702,20 +686,16 @@ function dsuFind(parent, x) {
     return x;
 }
 /**
- * Disjoint-set union by size.
- * @param {Int32Array} parent @param {Int32Array} setSize @param {number} a @param {number} b
+ * Disjoint-set union; path halving alone keeps the trees shallow enough here.
+ * @param {Int32Array} parent @param {number} a @param {number} b
  */
-function dsuUnion(parent, setSize, a, b) {
-    let ra = dsuFind(parent, a), rb = dsuFind(parent, b);
-    if (ra === rb) return;
-    if (setSize[ra] < setSize[rb]) { const t = ra; ra = rb; rb = t; }
-    parent[rb] = ra; setSize[ra] += setSize[rb];
+function dsuUnion(parent, a, b) {
+    const ra = dsuFind(parent, a), rb = dsuFind(parent, b);
+    if (ra !== rb) parent[rb] = ra;
 }
 
 /** @param {Int32Array} a @param {number} cap */
 function grow32(a, cap) { const g = new Int32Array(cap); g.set(a); return g; }
-/** @param {Float64Array} a @param {number} cap */
-function grow64(a, cap) { const g = new Float64Array(cap); g.set(a); return g; }
 
 /**
  * Static packed Hilbert R-tree over points with an implicit layout: level 0 is the points themselves in Hilbert
