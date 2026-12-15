@@ -9,7 +9,7 @@ const NODE_SIZE = 8; // point-tree fan-out (8 beat 4, 16 and 32 across real and 
  *   `[lng, lat, radius, startAngle, endAngle]` — lng/lat°, radius km, angles in radians measured from east
  *   CCW, pre-unwrapped so `endAngle ≥ startAngle` and `sweep = endAngle − startAngle ∈ (0, 2π]`. A full
  *   circle is one `[…, 0, 2π]`.
- * @typedef {Arc[]} Ring          ordered CCW (interior on the left)
+ * @typedef {Arc[]} Ring          ordered CCW (interior on the left); empty only when the union is the whole sphere
  * @typedef {Ring[]} Polygon      shell first, then holes
  * @typedef {Polygon[]} Topology  what `arcs()` returns
  */
@@ -94,6 +94,7 @@ function build(lng, lat, r) {
     const order = sortByRadius(r);
 
     const slng = new Float64Array(n);
+    const qlng = new Float64Array(n); // slng wrapped into [−180, 180] for the spatial index
     const slat = new Float64Array(n);
     const sr = new Float64Array(n);
     const cx = new Float64Array(n); // center unit vectors
@@ -106,6 +107,7 @@ function build(lng, lat, r) {
         const o = order[i];
         const lngi = lng[o], lati = lat[o], ri = r[o];
         slng[i] = lngi;
+        qlng[i] = lngi >= -180 && lngi <= 180 ? lngi : lngi - 360 * Math.round(lngi / 360);
         slat[i] = lati;
         sr[i] = ri;
 
@@ -125,9 +127,9 @@ function build(lng, lat, r) {
             sinR[i] = Math.sin(rho);
         }
     }
-    const tree = buildTree(slng, slat);
+    const tree = buildTree(qlng, slat);
 
-    return {n, lng: slng, lat: slat, r: sr, cx, cy, cz, cosR, sinR, tree};
+    return {n, lng: slng, qlng, lat: slat, r: sr, cx, cy, cz, cosR, sinR, tree};
 }
 
 /**
@@ -152,7 +154,7 @@ function build(lng, lat, r) {
  *   component: Int32Array, componentCount: number}}
  */
 function scan(state) {
-    const {n, lng, lat, r, cx, cy, cz, cosR, sinR, tree} = state;
+    const {n, qlng, lat, r, cx, cy, cz, cosR, sinR, tree} = state;
     const covered = new Uint8Array(n);
     let pairCount = 0, coveredCount = 0;
 
@@ -194,7 +196,7 @@ function scan(state) {
         if (covered[i]) continue;
         kill(i);
         const xi = cx[i], yi = cy[i], zi = cz[i], cosRi = cosR[i], sinRi = sinR[i];
-        const lngi = lng[i], lati = lat[i];
+        const lngi = qlng[i], lati = lat[i];
 
         // query box: the cap's lng half-width is asin(sin ρ / cos φ) unless it reaches a pole; a range
         // crossing the antimeridian gets a second, wrapped lng range (empty by default)
@@ -496,19 +498,20 @@ function sortEvents(key, tag, lo, hi) {
  *
  * **Nest.** Each ring belongs to a polygon by *connectivity*, not geometric search: a connected component of
  * the union is one shell + zero or more holes, and a hole always belongs to its own component's shell. So
- * group rings by `scan`'s component id (shared by all arcs in a ring) — the single positive-area ring is the
- * shell, negatives are its holes — and emit one polygon per component. No point-in-ring containment test. An
- * isolated disk and an "island in a hole" are each their own component → their own polygon, exactly as RFC
- * 7946 wants (the case a naive point-in-ring nester mis-parents).
+ * group rings by `scan`'s component id (shared by all arcs in a ring) and emit one polygon per component. No
+ * point-in-ring containment test. An isolated disk and an "island in a hole" are each their own component →
+ * their own polygon, exactly as RFC 7946 wants (the case a naive point-in-ring nester mis-parents).
  *
- * Orientation is the sign of each ring's signed spherical area, computed analytically as we walk: geodesic
- * polygon through the arc endpoints (fan of signed spherical triangles from the first vertex) plus, per arc,
- * the segment between the small-circle arc and its chord `Δθ·(1 − cosρ) − triExcess(c, A, B)` (cap sector
- * minus geodesic triangle). A full circle's ring is the whole cap `2π·(1 − cosρ)`. Shells come out CCW
- * (positive area — already RFC 7946 winding, so sampling needs no reversal), holes CW (negative). Arc angles
- * are pre-unwrapped (`endAngle = startAngle + sweep`, `sweep ∈ (0, 2π]`); a full circle yields `[…, 0, 2π]`.
- *
- * A component missing its shell (or carrying two) is an internal-consistency violation and throws.
+ * Every ring keeps its component on the left, so on the sphere "shell" is only a convention: we pick the ring
+ * with the least area on its left (the most outside it), which is the planar shell whenever the component
+ * covers under half the sphere, and still a valid polygon when it covers more. The left area is the ring's
+ * signed spherical area taken mod 4π, computed analytically as we walk: geodesic polygon through the arc
+ * endpoints (fan of signed spherical triangles from the first vertex) plus, per arc, the segment between the
+ * small-circle arc and its chord `Δθ·(1 − cosρ) − triExcess(c, A, B)` (cap sector minus geodesic triangle). A
+ * full circle's ring is the whole cap `2π·(1 − cosρ)`. Rings already come out with RFC 7946 winding (shells
+ * CCW, holes CW), so sampling needs no reversal. Arc angles are pre-unwrapped (`endAngle = startAngle +
+ * sweep`, `sweep ∈ (0, 2π]`); a full circle yields `[…, 0, 2π]`. A component without rings has all of its
+ * circles jointly covered, so the union is the whole sphere: it gets a single empty ring.
  *
  * @param {ReturnType<typeof build>} state
  * @param {{points: Float64Array, pointCount: number, component: Int32Array,
@@ -526,18 +529,18 @@ function stitch(state, scanResult, arcResult) {
     const arcByStartId = new Int32Array(pointCount).fill(-1);
     for (let k = 0; k < arcCount; k++) if (arcStartId[k] !== -1) arcByStartId[arcStartId[k]] = k;
 
-    // Per component, filled as rings close: the shell (positive area) and a lazily-created hole list.
-    // `null` holes for the common hole-free component avoids an empty-array alloc.
-    /** @type {(Ring | null)[]} */ const shellOf = new Array(componentCount).fill(null);
-    /** @type {(Ring[] | null)[]} */ const holesOf = new Array(componentCount).fill(null);
+    // Per component, filled as rings close: its rings in closing order and the index of the shell so far.
+    /** @type {Ring[][]} */ const ringsOf = [];
+    for (let comp = 0; comp < componentCount; comp++) ringsOf.push([]);
+    const shellIndex = new Int32Array(componentCount);
+    const shellArea = new Float64Array(componentCount).fill(Infinity);
 
-    // file a just-closed ring into its component as the shell (area ≥ 0) or a hole.
-    /** @param {Ring} ring @param {number} comp @param {number} area */
+    /** @param {Ring} ring @param {number} comp @param {number} area signed area, wrapped below into (0, 4π) */
     const fileRing = (ring, comp, area) => {
-        if (area >= 0) {
-            if (shellOf[comp]) throw new Error('A connected component has more than one shell ring.');
-            shellOf[comp] = ring;
-        } else (holesOf[comp] ??= []).push(ring);
+        const leftArea = area < 0 ? area + 2 * TWO_PI : area;
+        const rings = ringsOf[comp];
+        if (leftArea < shellArea[comp]) { shellArea[comp] = leftArea; shellIndex[comp] = rings.length; }
+        rings.push(ring);
     };
 
     const visited = new Uint8Array(arcCount);
@@ -595,11 +598,10 @@ function stitch(state, scanResult, arcResult) {
 
     /** @type {Topology} */ const topology = [];
     for (let comp = 0; comp < componentCount; comp++) {
-        const shell = shellOf[comp];
-        if (!shell) throw new Error('A connected component has no shell ring.');
-        /** @type {Polygon} */ const poly = [shell];
-        const holes = holesOf[comp];
-        if (holes) for (const h of holes) poly.push(h);
+        const rings = ringsOf[comp], s = shellIndex[comp];
+        if (rings.length === 0) { topology.push([[]]); continue; } // whole sphere
+        /** @type {Polygon} */ const poly = [rings[s]];
+        for (let k = 0; k < rings.length; k++) if (k !== s) poly.push(rings[k]);
         topology.push(poly);
     }
     return topology;
@@ -637,6 +639,7 @@ function sample(topology, options = {}) {
  * @param {Ring} ring @param {number} tol @param {number} minPts @returns {number[][]}
  */
 function sampleRing(ring, tol, minPts) {
+    if (ring.length === 0) return [[-180, -90], [180, -90], [180, 90], [-180, 90], [-180, -90]]; // whole sphere
     /** @type {number[][]} */ const out = [];
     for (const [lngDeg, latDeg, rad, t0, t1] of ring) {
         // recompute the local frame at this arc's circle (mirrors `build`)

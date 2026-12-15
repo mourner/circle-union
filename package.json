@@ -23,13 +23,11 @@
   },
   "author": "Volodymyr Agafonkin",
   "license": "ISC",
-  "dependencies": {
-    "flatbush": "^4.6.2",
-    "geoflatbush": "^2.2.1"
-  },
   "devDependencies": {
     "eslint": "^10.5.0",
     "eslint-config-mourner": "^5.0.1",
+    "flatbush": "^4.6.2",
+    "geoflatbush": "^2.2.1",
     "rolldown": "^1.1.2",
     "typescript": "^6.0.3"
   }

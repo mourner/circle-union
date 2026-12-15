@@ -6,9 +6,9 @@
 //     well-formedness, and the independent membership-oracle check;
 //   • hand-built synthetic cases with known topology, run in microseconds.
 //
-// Cheap structural invariants (every ring closes, every arc consumed once, one shell per component, arc
-// count ≤ 6n−12) are no longer asserted here — they are runtime throws inside the pipeline, so any violation
-// makes `arcs()`/`geojson()` throw.
+// Cheap structural invariants (every ring closes, every arc consumed once, arc count ≤ 6n−12) are no longer
+// asserted here — they are runtime throws inside the pipeline, so any violation makes `arcs()`/`geojson()`
+// throw.
 //
 // No Monte-Carlo, no randomness: the area is pinned to a golden constant and the oracle sweeps rims at fixed
 // angles, so a failure is a real regression, never flake.
@@ -168,6 +168,35 @@ test('ring of circles encloses a hole', () => {
     assert.deepEqual([u.components, u.holes], [1, 1]);
     assert.equal(u.arcs[0].length, 2, 'one Polygon with an outer ring + one hole');
     assertCheck(checkTopology(u.input, u.arcs));
+});
+
+test('union covering most of the sphere still gets one shell per component', () => {
+    const lng = [0, 0], lat = [90, -90], r = [2500, 2500];
+    for (let la = -60; la <= 60; la += 30) for (let g = -180; g < 180; g += 30) { lng.push(g); lat.push(la); r.push(1700); }
+    const u = union(lng, lat, r);
+    assert.deepEqual([u.components, u.holes], [1, 47], 'the 48 gaps between the circles: one as the shell, the rest holes');
+    assertCheck(checkTopology(u.input, u.arcs));
+});
+
+test('union covering the whole sphere → one polygon with an empty ring', () => {
+    const u = union([0, 90, 180, -90, 0, 0], [0, 0, 0, 0, 90, -90], [7000, 7000, 7000, 7000, 7000, 7000]);
+    assert.deepEqual(u.arcs, [[[]]]);
+    assert.deepEqual(u.geojson.coordinates, [[[[-180, -90], [180, -90], [180, 90], [-180, 90], [-180, -90]]]]);
+});
+
+test('longitudes outside ±180 match their wrapped equivalents', () => {
+    const D = (20 / R) * 180 / Math.PI;
+    const lng = [], wrapped = [], lat = [], r = [];
+    for (let k = 0; k < 8; k++) { // a ring of circles around the antimeridian, each written a different way
+        const a = k * Math.PI / 4, g = 180 + D * Math.cos(a), w = g > 180 ? g - 360 : g;
+        lng.push(w + 360 * ((k % 3) - 1)); wrapped.push(w); lat.push(D * Math.sin(a)); r.push(9);
+    }
+    const u = union(lng, lat, r), w = union(wrapped, lat, r);
+    assert.deepEqual([u.components, u.holes], [1, 1]);
+    const angles = (/** @type {number[][][][]} */ arcs) => arcs.flat(2).map(a => [a[1], a[2], a[3], a[4]]);
+    const a = angles(u.arcs), b = angles(w.arcs);
+    assert.equal(a.length, b.length);
+    for (let k = 0; k < a.length; k++) for (let c = 0; c < 4; c++) assert.ok(Math.abs(a[k][c] - b[k][c]) < 1e-9);
 });
 
 test('empty union → empty output', () => {
