@@ -223,8 +223,9 @@ function scan(state) {
                 const c1 = Math.min(c0 + B, n);
                 for (let k = c0; k < c1; k++) {
                     const lj = leafLat[k], gj = leafLng[k];
-                    if (lj < minLat || lj > maxLat) continue;
-                    if ((gj < minLng || gj > maxLng) && (gj < minLng2 || gj > maxLng2)) continue;
+                    // one branch for the whole box test: its outcome is hard to predict, unlike the separate tests
+                    if (+(lj < minLat) | +(lj > maxLat) |
+                        (+(gj < minLng) | +(gj > maxLng)) & (+(gj < minLng2) | +(gj > maxLng2))) continue;
                     const j = leafItem[k];
                     if (j <= i || covered[j]) continue;
                     const cij = xi * cx[j] + yi * cy[j] + zi * cz[j];
@@ -246,9 +247,9 @@ function scan(state) {
                 const t = base + c;
                 if (live[t] === 0) continue;
                 const p = t * 4;
-                if (nodeBoxes[p + 3] < minLat || nodeBoxes[p + 1] > maxLat) continue;
                 const bMinLng = nodeBoxes[p], bMaxLng = nodeBoxes[p + 2];
-                if ((bMaxLng < minLng || bMinLng > maxLng) && (bMaxLng < minLng2 || bMinLng > maxLng2)) continue;
+                if (+(nodeBoxes[p + 3] < minLat) | +(nodeBoxes[p + 1] > maxLat) |
+                    (+(bMaxLng < minLng) | +(bMinLng > maxLng)) & (+(bMaxLng < minLng2) | +(bMinLng > maxLng2))) continue;
                 stack[sp++] = c;
                 stack[sp++] = level - 1;
             }
@@ -529,18 +530,18 @@ function stitch(state, scanResult, arcResult) {
     const arcByStartId = new Int32Array(pointCount).fill(-1);
     for (let k = 0; k < arcCount; k++) if (arcStartId[k] !== -1) arcByStartId[arcStartId[k]] = k;
 
-    // Per component, filled as rings close: its rings in closing order and the index of the shell so far.
-    /** @type {Ring[][]} */ const ringsOf = [];
-    for (let comp = 0; comp < componentCount; comp++) ringsOf.push([]);
-    const shellIndex = new Int32Array(componentCount);
+    // Rings in closing order with their component, and per component the ring with the least left area so far.
+    /** @type {Ring[]} */ const rings = [];
+    /** @type {number[]} */ const ringComp = [];
+    const shellIndex = new Int32Array(componentCount).fill(-1);
     const shellArea = new Float64Array(componentCount).fill(Infinity);
 
     /** @param {Ring} ring @param {number} comp @param {number} area signed area, wrapped below into (0, 4π) */
     const fileRing = (ring, comp, area) => {
         const leftArea = area < 0 ? area + 2 * TWO_PI : area;
-        const rings = ringsOf[comp];
         if (leftArea < shellArea[comp]) { shellArea[comp] = leftArea; shellIndex[comp] = rings.length; }
         rings.push(ring);
+        ringComp.push(comp);
     };
 
     const visited = new Uint8Array(arcCount);
@@ -598,12 +599,10 @@ function stitch(state, scanResult, arcResult) {
 
     /** @type {Topology} */ const topology = [];
     for (let comp = 0; comp < componentCount; comp++) {
-        const rings = ringsOf[comp], s = shellIndex[comp];
-        if (rings.length === 0) { topology.push([[]]); continue; } // whole sphere
-        /** @type {Polygon} */ const poly = [rings[s]];
-        for (let k = 0; k < rings.length; k++) if (k !== s) poly.push(rings[k]);
-        topology.push(poly);
+        const s = shellIndex[comp];
+        topology.push([s === -1 ? [] : rings[s]]); // no rings: the union is the whole sphere
     }
+    for (let k = 0; k < rings.length; k++) if (shellIndex[ringComp[k]] !== k) topology[ringComp[k]].push(rings[k]);
     return topology;
 }
 
@@ -780,98 +779,88 @@ function buildTree(lng, lat) {
 }
 
 /**
- * Indices that sort 32-bit keys ascending (stable LSD radix, two 16-bit passes).
+ * Indices that sort 32-bit keys ascending: stable LSD radix in 11, 11 and 10-bit digits, histograms in one pass.
  * @param {Uint32Array} keys
  */
 function radixSort32(keys) {
-    const n = keys.length;
-    let order = new Uint32Array(n), tmp = new Uint32Array(n);
-    for (let i = 0; i < n; i++) order[i] = i;
-    const count = new Uint32Array(1 << 16);
-    for (let shift = 0; shift < 32; shift += 16) {
-        count.fill(0);
-        for (let i = 0; i < n; i++) count[(keys[i] >>> shift) & 0xffff]++;
-        let sum = 0;
-        for (let d = 0; d < 65536; d++) { const c = count[d]; count[d] = sum; sum += c; }
-        for (let k = 0; k < n; k++) { const o = order[k]; tmp[count[(keys[o] >>> shift) & 0xffff]++] = o; }
-        const t = order; order = tmp; tmp = t;
+    const n = keys.length, counts = new Uint32Array(5120);
+    const a = new Uint32Array(n), b = new Uint32Array(n);
+    for (let i = 0; i < n; i++) {
+        const k = keys[i];
+        counts[k & 2047]++;
+        counts[2048 + ((k >>> 11) & 2047)]++;
+        counts[4096 + (k >>> 22)]++;
     }
-    return order;
+    for (let d = 0, s0 = 0, s1 = 0, s2 = 0; d < 2048; d++) {
+        const c0 = counts[d], c1 = counts[2048 + d];
+        counts[d] = s0; s0 += c0;
+        counts[2048 + d] = s1; s1 += c1;
+        if (d < 1024) { const c2 = counts[4096 + d]; counts[4096 + d] = s2; s2 += c2; }
+    }
+    for (let i = 0; i < n; i++) a[counts[keys[i] & 2047]++] = i;
+    for (let k = 0; k < n; k++) { const o = a[k]; b[counts[2048 + ((keys[o] >>> 11) & 2047)]++] = o; }
+    for (let k = 0; k < n; k++) { const o = b[k]; a[counts[4096 + (keys[o] >>> 22)]++] = o; }
+    return a;
 }
 
-/**
- * Hilbert curve index of (x, y), 16 bits each (Flatbush's port of http://threadlocalmutex.com/).
- * @param {number} x @param {number} y
- */
+// Hilbert curve index of (x, y), 16 bits each, four levels at a time (Flatbush's lookup table): each entry
+// maps the current orientation and four bits of each coordinate to the next orientation and a byte of index.
+const SWAP = 1 << 8, FLIP = 1 << 9;
+const hilbertTable = new Uint16Array(1024);
+for (let i = 0; i < 1024; i++) {
+    let state = i & (SWAP | FLIP), value = 0;
+    for (let bit = 3; bit >= 0; bit--) {
+        let x = (i >> (bit + 4)) & 1, y = (i >> bit) & 1;
+        if (state & SWAP) { const t = x; x = y; y = t; }
+        if (state & FLIP) { x ^= 1; y ^= 1; }
+        value = (value << 2) | (x << 1) | (x ^ y);
+        if (!y) state ^= x ? SWAP | FLIP : SWAP; // the first and last quadrants reorient the subcurve
+    }
+    hilbertTable[i] = state | value;
+}
+
+/** @param {number} x @param {number} y */
 function hilbert(x, y) {
-    let a = x ^ y;
-    let b = 0xFFFF ^ a;
-    let c = 0xFFFF ^ (x | y);
-    let d = x & (y ^ 0xFFFF);
-
-    let A = a | (b >> 1);
-    let B = (a >> 1) ^ a;
-    let C = ((c >> 1) ^ (b & (d >> 1))) ^ c;
-    let D = ((a & (c >> 1)) ^ (d >> 1)) ^ d;
-
-    a = A; b = B; c = C; d = D;
-    A = ((a & (a >> 2)) ^ (b & (b >> 2)));
-    B = ((a & (b >> 2)) ^ (b & ((a ^ b) >> 2)));
-    C ^= ((a & (c >> 2)) ^ (b & (d >> 2)));
-    D ^= ((b & (c >> 2)) ^ ((a ^ b) & (d >> 2)));
-
-    a = A; b = B; c = C; d = D;
-    A = ((a & (a >> 4)) ^ (b & (b >> 4)));
-    B = ((a & (b >> 4)) ^ (b & ((a ^ b) >> 4)));
-    C ^= ((a & (c >> 4)) ^ (b & (d >> 4)));
-    D ^= ((b & (c >> 4)) ^ ((a ^ b) & (d >> 4)));
-
-    a = A; b = B; c = C; d = D;
-    C ^= ((a & (c >> 8)) ^ (b & (d >> 8)));
-    D ^= ((b & (c >> 8)) ^ ((a ^ b) & (d >> 8)));
-
-    a = C ^ (C >> 1);
-    b = D ^ (D >> 1);
-
-    let i0 = x ^ y;
-    let i1 = b | (0xFFFF ^ (i0 | a));
-
-    i0 = (i0 | (i0 << 8)) & 0x00FF00FF;
-    i0 = (i0 | (i0 << 4)) & 0x0F0F0F0F;
-    i0 = (i0 | (i0 << 2)) & 0x33333333;
-    i0 = (i0 | (i0 << 1)) & 0x55555555;
-
-    i1 = (i1 | (i1 << 8)) & 0x00FF00FF;
-    i1 = (i1 | (i1 << 4)) & 0x0F0F0F0F;
-    i1 = (i1 | (i1 << 2)) & 0x33333333;
-    i1 = (i1 | (i1 << 1)) & 0x55555555;
-
-    return ((i1 << 1) | i0) >>> 0;
+    let value = 0, entry = 0;
+    for (let shift = 12; shift >= 0; shift -= 4) {
+        entry = hilbertTable[(entry & (SWAP | FLIP)) | (((x >> shift) & 15) << 4) | ((y >> shift) & 15)];
+        value = (value << 8) | (entry & 255);
+    }
+    return value >>> 0;
 }
 
 /**
  * Sort circle indices by descending radius, ties by ascending index: a stable LSD radix sort on the radii's
- * IEEE bits (positive doubles order like their bit patterns), 16 bits per pass, skipping constant digits.
+ * IEEE bits (positive doubles order like their bit patterns, and inverting them makes it descending) in six
+ * digits of 11, 11, 11, 11, 10 and 10 bits, all extracted and counted in one pass; constant digits are skipped.
  * @param {Float64Array} r
  * @returns {Uint32Array}
  */
 function sortByRadius(r) {
     const n = r.length;
     const bits = new Uint32Array(r.buffer, r.byteOffset, n * 2); // [lo, hi] per radius (little-endian)
+    const counts = new Uint32Array(6 * 2048), digits = new Uint16Array(6 * n);
+    for (let i = 0; i < n; i++) {
+        const lo = ~bits[2 * i], hi = ~bits[2 * i + 1];
+        const d0 = lo & 2047, d1 = (lo >>> 11) & 2047, d2 = ((lo >>> 22) | (hi << 10)) & 2047;
+        const d3 = (hi >>> 1) & 2047, d4 = (hi >>> 12) & 1023, d5 = hi >>> 22;
+        digits[i] = d0; digits[n + i] = d1; digits[2 * n + i] = d2;
+        digits[3 * n + i] = d3; digits[4 * n + i] = d4; digits[5 * n + i] = d5;
+        counts[d0]++; counts[2048 + d1]++; counts[4096 + d2]++;
+        counts[6144 + d3]++; counts[8192 + d4]++; counts[10240 + d5]++;
+    }
     let order = new Uint32Array(n), tmp = new Uint32Array(n);
     for (let i = 0; i < n; i++) order[i] = i;
-    const count = new Uint32Array(1 << 16);
-    for (let pass = 0; pass < 4; pass++) {
-        const word = pass >> 1, shift = (pass & 1) * 16;
-        count.fill(0);
-        for (let i = 0; i < n; i++) count[(~bits[2 * i + word] >>> shift) & 0xffff]++; // ~ → descending
-        if (count[(~bits[word] >>> shift) & 0xffff] === n) continue; // digit constant across all keys
-        let sum = 0;
-        for (let d = 0; d < 65536; d++) { const c = count[d]; count[d] = sum; sum += c; }
-        for (let k = 0; k < n; k++) {
-            const o = order[k];
-            tmp[count[(~bits[2 * o + word] >>> shift) & 0xffff]++] = o;
+    for (let d = 0; d < 6; d++) {
+        const base = d * 2048, digit = digits.subarray(d * n, d * n + n);
+        let sum = 0, constant = false;
+        for (let v = 0; v < 2048; v++) {
+            const c = counts[base + v];
+            if (c === n) { constant = true; break; }
+            counts[base + v] = sum; sum += c;
         }
+        if (constant) continue;
+        for (let k = 0; k < n; k++) { const o = order[k]; tmp[counts[base + digit[o]]++] = o; }
         const t = order; order = tmp; tmp = t;
     }
     return order;
