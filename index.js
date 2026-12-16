@@ -6,6 +6,7 @@ const NODE_SIZE = 8; // point-tree fan-out (8 beat 4, 16 and 32 across real and 
 const SUBSET = 8; // widest intervals a circle's rim is first tested against
 const DENSE = 12; // later overlapping neighbours past which a circle is first tested for rim culling
 const NEAR_REACH = 0.45; // reach of the rim-culling search, in the circle's radii (doubled when it finds few)
+const FILTER_MIN = 64; // events past which `arcs` first sweeps the SUBSET widest intervals to drop covered ones
 const ENGULF = 0, LATER = 1, NEAR = 2; // `scan` search modes
 
 /**
@@ -263,7 +264,7 @@ function scan(state) {
     let pairs = new Int32Array(1 << 12);
     let np = 0;
     const width = new Float64Array(SUBSET), subset = new Int32Array(SUBSET);
-    const evKey = new Float64Array(2 * SUBSET), evTag = new Int32Array(2 * SUBSET);
+    const evKey = new Float64Array(2 * SUBSET), evTag = new Int32Array(2 * SUBSET), gaps = new Float64Array(2 * SUBSET);
     const pt = new Float64Array(6);
     const frame = new Float64Array(5);
 
@@ -305,11 +306,7 @@ function scan(state) {
         let m = 0;
         for (let a = 0; a < nf; a++) {
             const o = found[a], cij = xc * cx[o] + yc * cy[o] + zc * cz[o];
-            const w = (cosR[o] - cosRc * cij) / Math.sqrt(1 - cij * cij);
-            if (m === SUBSET && w >= width[SUBSET - 1]) continue;
-            let k = m < SUBSET ? m++ : SUBSET - 1; // insertion into the sorted list of the widest so far
-            for (; k > 0 && width[k - 1] > w; k--) { width[k] = width[k - 1]; subset[k] = subset[k - 1]; }
-            width[k] = w; subset[k] = o;
+            m = keepWidest(width, subset, m, (cosR[o] - cosRc * cij) / Math.sqrt(1 - cij * cij), o);
         }
 
         circleFrame(state, c, frame);
@@ -323,13 +320,7 @@ function scan(state) {
             evKey[e] = ks; evTag[e] = 0; evKey[e + 1] = kt; evTag[e + 1] = 1;
             if (ks > kt) depth++;
         }
-        if (depth === 0) return false;
-        sortEvents(evKey, evTag, 0, 2 * m - 1);
-        for (let e = 0; e < 2 * m; e++) {
-            if (evTag[e] === 0) depth++;
-            else if (--depth === 0) return false;
-        }
-        return true;
+        return depth > 0 && sweepGaps(evKey, evTag, m, depth, gaps) === 0;
     }
 
     // compact roots → dense component ids over live circles
@@ -488,6 +479,8 @@ function arcs(state, scanResult) {
     // events (start, end) per interval, tagged pointId << 1 | isEnd
     const evKey = new Float64Array(2 * maxDegree);
     const evTag = new Int32Array(2 * maxDegree);
+    const width = new Float64Array(SUBSET), subset = new Int32Array(SUBSET), inSubset = new Uint8Array(maxDegree);
+    const subKey = new Float64Array(2 * SUBSET), subTag = new Int32Array(2 * SUBSET), gaps = new Float64Array(2 * SUBSET);
 
     for (let c = 0; c < n; c++) {
         if (covered[c] || culled[c]) continue;
@@ -499,7 +492,7 @@ function arcs(state, scanResult) {
         circleFrame(state, c, frame);
 
         let depth = 0; // starts as the number of intervals wrapping the seam
-        const len = 2 * (hi - lo);
+        let len = 2 * (hi - lo);
         for (let a = lo, e = 0; a < hi; a++, e += 2) {
             const side = adj[a] & 1, base = adj[a] & ~1; // a pair's points are IDs 2·pi (p+) and 2·pi + 1 (p−)
             const s = base + 1 - side, t = base + side;
@@ -507,6 +500,38 @@ function arcs(state, scanResult) {
             const ks = frameKey(frame, points, s * 3), kt = frameKey(frame, points, t * 3);
             evKey[e] = ks; evKey[e + 1] = kt;
             if (ks > kt) depth++;
+        }
+        if (len > FILTER_MIN) {
+            // Sweep the SUBSET widest intervals first and keep them along with any interval reaching into a gap
+            // they leave: every other one lies inside their union, so dropping it can't change the sweep.
+            let m = 0;
+            for (let e = 0; e < len; e += 2) {
+                const w = evKey[e] - evKey[e + 1]; // minus the key span
+                m = keepWidest(width, subset, m, w > 0 ? w - 4 : w, e);
+            }
+            let d = 0;
+            for (let a = 0; a < m; a++) {
+                const e = subset[a], ks = evKey[e], kt = evKey[e + 1];
+                subKey[2 * a] = ks; subTag[2 * a] = 0; subKey[2 * a + 1] = kt; subTag[2 * a + 1] = 1;
+                if (ks > kt) d++;
+                inSubset[e >> 1] = 1;
+            }
+            const ng = sweepGaps(subKey, subTag, m, d, gaps);
+            let k = 0;
+            depth = 0;
+            for (let e = 0; e < len; e += 2) {
+                const ks = evKey[e], kt = evKey[e + 1];
+                let keep = inSubset[e >> 1] === 1;
+                inSubset[e >> 1] = 0;
+                for (let g = 0; !keep && g < 2 * ng; g += 2) {
+                    keep = inArc(gaps[g], ks, kt) || inArc(ks, gaps[g], gaps[g + 1]);
+                }
+                if (!keep) continue;
+                evKey[k] = ks; evTag[k] = evTag[e]; evKey[k + 1] = kt; evTag[k + 1] = evTag[e + 1];
+                if (ks > kt) depth++;
+                k += 2;
+            }
+            len = k;
         }
         sortEvents(evKey, evTag, 0, len - 1);
 
@@ -579,6 +604,46 @@ function sortEvents(key, tag, lo, hi) {
         }
         key[b + 1] = k; tag[b + 1] = t;
     }
+}
+
+/**
+ * Insert item i of width rank w (smaller is wider) into the ascending list of the m widest so far, capped at
+ * SUBSET; returns the new length.
+ * @param {Float64Array} width @param {Int32Array} idx @param {number} m @param {number} w @param {number} i
+ */
+function keepWidest(width, idx, m, w, i) {
+    if (m === SUBSET && w >= width[SUBSET - 1]) return m;
+    let k = m < SUBSET ? m++ : SUBSET - 1;
+    for (; k > 0 && width[k - 1] > w; k--) { width[k] = width[k - 1]; idx[k] = idx[k - 1]; }
+    width[k] = w; idx[k] = i;
+    return m;
+}
+
+/**
+ * Sort m intervals given as events (2a: start, 2a + 1: end), `depth` of them wrapping the seam, and write the
+ * gaps they leave to `gaps` as (start, end) key pairs; returns the gap count.
+ * @param {Float64Array} key @param {Int32Array} tag @param {number} m @param {number} depth @param {Float64Array} gaps
+ */
+function sweepGaps(key, tag, m, depth, gaps) {
+    sortEvents(key, tag, 0, 2 * m - 1);
+    let ng = 0, open = false;
+    for (let e = 0; e < 2 * m; e++) {
+        if (tag[e] & 1) {
+            if (--depth === 0) { gaps[2 * ng++] = key[e]; open = true; }
+        } else if (depth++ === 0 && open) {
+            gaps[2 * ng - 1] = key[e]; open = false;
+        }
+    }
+    if (open) gaps[2 * ng - 1] = key[0]; // a gap wrapping the seam ends at the first start
+    return ng;
+}
+
+/**
+ * Whether key x lies in the closed circular range a → b.
+ * @param {number} x @param {number} a @param {number} b
+ */
+function inArc(x, a, b) {
+    return a <= b ? x >= a && x <= b : x >= a || x <= b;
 }
 
 /**
