@@ -1,6 +1,6 @@
 {
   "name": "circle-union",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Fast union of geographic circles into coverage polygons with holes.",
   "type": "module",
   "module": "index.js",
