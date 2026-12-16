@@ -4,8 +4,8 @@ const R = 6371; // mean Earth radius, km
 const TWO_PI = 2 * Math.PI;
 const NODE_SIZE = 8; // point-tree fan-out (8 beat 4, 16 and 32 across real and random workloads)
 const SUBSET = 8; // widest intervals a circle's rim is first tested against
-const DENSE = 16; // later overlapping neighbours past which a circle is first tested for rim culling
-const NEAR_REACH = 0.5; // reach of the rim-culling search, in the circle's radii (doubled when it finds few)
+const DENSE = 12; // later overlapping neighbours past which a circle is first tested for rim culling
+const NEAR_REACH = 0.45; // reach of the rim-culling search, in the circle's radii (doubled when it finds few)
 const ENGULF = 0, LATER = 1, NEAR = 2; // `scan` search modes
 
 /**
@@ -147,7 +147,7 @@ function build(lng, lat, r) {
  *      and joins their components. A circle with more than DENSE of them is first tested for rim culling: if the
  *      SUBSET widest intervals its near neighbours (centres within NEAR·ρ, twice that when few are found) cover
  *      on its rim leave no gap, neither do all intervals (same points, keys and tie order as `arcs`), so it is
- *      `culled`: joined to those neighbours and paired only with later survivors, which are all decided by then.
+ *      `culled`: joined to those SUBSET circles and paired only with later survivors, all decided by then.
  *      On dense data this culls nearly every circle but the outer shell and hole edges, and pairs between two
  *      culled circles are never stored or solved.
  *
@@ -273,13 +273,13 @@ function scan(state) {
         if (nf > DENSE) {
             search(c, NEAR, NEAR_REACH * rho[c], live, n);
             let cull = rimCovered(c);
-            if (!cull && nf > 0 && nf < SUBSET) { // few near neighbours: the circles may be sparser than assumed
+            if (!cull && nf < SUBSET) { // few near neighbours: the circles may be sparser than assumed
                 search(c, NEAR, 2 * NEAR_REACH * rho[c], live, n);
                 cull = rimCovered(c);
             }
             if (cull) {
                 culled[c] = 1;
-                for (let a = 0; a < nf; a++) dsuUnion(parent, c, found[a]);
+                for (let a = 0; a < SUBSET && a < nf; a++) dsuUnion(parent, c, subset[a]);
             }
             search(c, LATER, 2 * rho[c], cull ? kept : done, n);
         }
