@@ -5,7 +5,7 @@ const TWO_PI = 2 * Math.PI;
 const NODE_SIZE = 8; // point-tree fan-out (8 beat 4, 16 and 32 across real and random workloads)
 const SUBSET = 8; // widest intervals a circle's rim is first tested against
 const DENSE = 12; // later overlapping neighbours past which a circle is first tested for rim culling
-const NEAR_REACH = 0.45; // reach of the rim-culling search, in the circle's radii (doubled when it finds few)
+const NEAR_REACH = 0.45; // max reach of the rim-culling search, in the circle's radii (doubled when it finds few)
 const FILTER_MIN = 64; // events past which `arcs` first sweeps the SUBSET widest intervals to drop covered ones
 const ENGULF = 0, LATER = 1, NEAR = 2; // `scan` search modes
 
@@ -146,11 +146,12 @@ function build(lng, lat, r) {
  *      centres count as engulfed by the first of them.
  *   2. In reverse order, each live circle finds the later live circles it properly overlaps, records the pairs
  *      and joins their components. A circle with more than DENSE of them is first tested for rim culling: if the
- *      SUBSET widest intervals its near neighbours (centres within NEAR·ρ, twice that when few are found) cover
- *      on its rim leave no gap, neither do all intervals (same points, keys and tie order as `arcs`), so it is
- *      `culled`: joined to those SUBSET circles and paired only with later survivors, all decided by then.
- *      On dense data this culls nearly every circle but the outer shell and hole edges, and pairs between two
- *      culled circles are never stored or solved.
+ *      SUBSET widest intervals its near neighbours (centres within a reach adapted to find 2–4 × SUBSET, at
+ *      most NEAR_REACH·ρ, twice that when few are found) cover on its rim leave no gap, neither do all
+ *      intervals (same points, keys and tie order as `arcs`), so it is `culled`: joined to those SUBSET
+ *      circles and paired only with later survivors, all decided by then. On dense data this culls nearly
+ *      every circle but the outer shell and hole edges, and pairs between two culled circles are never stored
+ *      or solved.
  *
  * Components still come out whole although culled pairs are not joined: if that split a true component into
  * parts X and Y, the boundary of X's union would be made only of survivor rims (culled rims are covered within
@@ -268,14 +269,18 @@ function scan(state) {
     const pt = new Float64Array(6);
     const frame = new Float64Array(5);
 
+    let nearReach = Infinity; // tracks local density, so the near search finds a few SUBSETs at any radius
     for (let c = n - 1; c >= 0; c--) {
         if (covered[c]) continue;
         search(c, LATER, 2 * rho[c], done, DENSE);
         if (nf > DENSE) {
-            search(c, NEAR, NEAR_REACH * rho[c], live, n);
+            const reach = Math.min(NEAR_REACH * rho[c], nearReach);
+            search(c, NEAR, reach, live, n);
+            if (nf > 4 * SUBSET) nearReach = 0.8 * reach;
+            else if (nf < 2 * SUBSET) nearReach = 1.25 * reach;
             let cull = rimCovered(c);
             if (!cull && nf < SUBSET) { // few near neighbours: the circles may be sparser than assumed
-                search(c, NEAR, 2 * NEAR_REACH * rho[c], live, n);
+                search(c, NEAR, 2 * reach, live, n);
                 cull = rimCovered(c);
             }
             if (cull) {
