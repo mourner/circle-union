@@ -37,7 +37,8 @@ export class CircleUnion {
     }
 
     /**
-     * Add a circle. Returns its index. Throws past the reserved count.
+     * Add a circle. Returns its index, or -1 if the radius isn't positive (such circles are skipped). Throws
+     * past the reserved count.
      * @param {number} lng longitude in degrees
      * @param {number} lat latitude in degrees
      * @param {number} r radius in km
@@ -45,6 +46,7 @@ export class CircleUnion {
      */
     add(lng, lat, r) {
         if (this._pos >= this._lng.length) throw new Error('Added more circles than reserved.');
+        if (!(r > 0)) return -1;
         const i = this._pos++;
         this._lng[i] = lng; this._lat[i] = lat; this._r[i] = r;
         this._topology = null;

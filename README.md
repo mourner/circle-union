@@ -49,7 +49,7 @@ Creates a builder that will hold a given number of circles (`numItems`).
 
 #### `u.add(lng, lat, r)`
 
-Adds a circle centered at `lng`, `lat` (degrees) with radius `r` (km). Returns a zero-based index. Throws if you add more circles than reserved.
+Adds a circle centered at `lng`, `lat` (degrees) with radius `r` (km). Returns a zero-based index, or `-1` if `r` isn't a positive number (such circles are skipped). Throws if you add more circles than reserved.
 
 #### `u.geojson([options])`
 

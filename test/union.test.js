@@ -259,6 +259,12 @@ test('empty union → empty output', () => {
     assert.deepEqual(u.geojson(), {type: 'MultiPolygon', coordinates: []});
 });
 
+test('circles without a positive radius are skipped', () => {
+    const u = new CircleUnion(4);
+    assert.deepEqual([u.add(0, 0, 0), u.add(0, 0, -1), u.add(0, 0, NaN), u.add(0, 0, 10)], [-1, -1, -1, 0]);
+    assert.equal(u.arcs().length, 1);
+});
+
 test('add past the reserved count throws', () => {
     const u = new CircleUnion(1);
     u.add(0, 0, 10);
