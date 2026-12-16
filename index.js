@@ -3,6 +3,10 @@ const RAD = Math.PI / 180;
 const R = 6371; // mean Earth radius, km
 const TWO_PI = 2 * Math.PI;
 const NODE_SIZE = 8; // point-tree fan-out (8 beat 4, 16 and 32 across real and random workloads)
+const SUBSET = 8; // widest intervals a circle's rim is first tested against
+const DENSE = 16; // later overlapping neighbours past which a circle is first tested for rim culling
+const NEAR_REACH = 0.5; // reach of the rim-culling search, in the circle's radii (doubled when it finds few)
+const ENGULF = 0, LATER = 1, NEAR = 2; // `scan` search modes
 
 /**
  * @typedef {[number, number, number, number, number]} Arc
@@ -100,7 +104,8 @@ function build(lng, lat, r) {
     const cx = new Float64Array(n); // center unit vectors
     const cy = new Float64Array(n);
     const cz = new Float64Array(n);
-    const cosR = new Float64Array(n); // cos/sin of angular radius ρ = r/R
+    const rho = new Float64Array(n); // angular radius ρ = r/R, and its cos/sin
+    const cosR = new Float64Array(n);
     const sinR = new Float64Array(n);
 
     for (let i = 0; i < n; i++) {
@@ -118,94 +123,93 @@ function build(lng, lat, r) {
         cy[i] = cosLat * sinLng;
         cz[i] = sinLat;
 
+        rho[i] = ri / R;
         if (i > 0 && ri === sr[i - 1]) { // radii come sorted, and real data repeats them a lot
             cosR[i] = cosR[i - 1];
             sinR[i] = sinR[i - 1];
         } else {
-            const rho = ri / R;
-            cosR[i] = Math.cos(rho);
-            sinR[i] = Math.sin(rho);
+            cosR[i] = Math.cos(rho[i]);
+            sinR[i] = Math.sin(rho[i]);
         }
     }
     const tree = buildTree(qlng, slat);
 
-    return {n, lng: slng, qlng, lat: slat, r: sr, cx, cy, cz, cosR, sinR, tree};
+    return {n, lng: slng, qlng, lat: slat, r: sr, rho, cx, cy, cz, cosR, sinR, tree};
 }
 
 /**
- * Single radius-descending pass over all owner pairs (`i < j`):
- *   - classify each overlapping pair; flag any circle fully engulfed by another as `covered` (globally
- *     redundant — excluded from all further work, both its own searches and as a target of others'). Exact
- *     duplicate centres count as engulfed by the first (largest) of them.
- *   - for each *properly* intersecting pair whose circles both survive the pass, solve the two planes ∩ sphere
- *     for the two boundary points `p± = α·cᵢ + β·cⱼ ± γ·n`, store them once under a stable integer ID shared
- *     by both circles' arc lists, and `union` the pair in a disjoint-set forest — the overlap graph's connected
- *     components *are* the union's, which `stitch` uses to nest holes into shells by grouping rather than by
- *     point-in-ring search.
+ * Find the overlapping pairs that can contribute boundary, in two passes over the point tree.
  *
- * Point storage is interleaved `[x,y,z]` (points are always consumed as whole vectors). Pair storage is
- * `[i, j, baseId]` per proper pair; the pair's two points are `baseId` (the `+γ` root) and `baseId + 1`
- * (the `−γ` root). `component` holds a compacted component id (0…componentCount−1) per active circle;
- * engulfed (`covered`) circles get −1 (dropped, never contribute a ring).
+ *   1. In radius-descending order, each circle still live at its turn flags every later (so smaller or equal)
+ *      circle it engulfs as `covered`: globally redundant, dropped from everything after. Exact duplicate
+ *      centres count as engulfed by the first of them.
+ *   2. In reverse order, each live circle finds the later live circles it properly overlaps, records the pairs
+ *      and joins their components. A circle with more than DENSE of them is first tested for rim culling: if the
+ *      SUBSET widest intervals its near neighbours (centres within NEAR·ρ, twice that when few are found) cover
+ *      on its rim leave no gap, neither do all intervals (same points, keys and tie order as `arcs`), so it is
+ *      `culled`: joined to those neighbours and paired only with later survivors, which are all decided by then.
+ *      On dense data this culls nearly every circle but the outer shell and hole edges, and pairs between two
+ *      culled circles are never stored or solved.
+ *
+ * Components still come out whole although culled pairs are not joined: if that split a true component into
+ * parts X and Y, the boundary of X's union would be made only of survivor rims (culled rims are covered within
+ * X), and any point of it inside Y's union would be an overlap that got joined; so neither union's boundary
+ * enters the other, which for two overlapping regions means they coincide.
+ *
+ * `pairs` is `[i, j]` per recorded pair with `i < j`. `component` holds a compacted component id
+ * (0…componentCount−1) per live circle, culled ones included; engulfed circles get −1.
  *
  * @param {ReturnType<typeof build>} state
- * @returns {{covered: Uint8Array, pairCount: number, coveredCount: number,
- *   points: Float64Array, pointCount: number, pairs: Int32Array,
- *   component: Int32Array, componentCount: number}}
+ * @returns {{covered: Uint8Array, coveredCount: number, culled: Uint8Array, pairCount: number,
+ *   pairs: Int32Array, component: Int32Array, componentCount: number}}
  */
 function scan(state) {
-    const {n, qlng, lat, r, cx, cy, cz, cosR, sinR, tree} = state;
-    const covered = new Uint8Array(n);
-    let pairCount = 0, coveredCount = 0;
-
-    // disjoint-set forest over circles (path halving, see dsuFind/dsuUnion).
-    // Each proper pair unions its two endpoints; roots partition active circles into components.
-    const parent = new Int32Array(n);
-    for (let i = 0; i < n; i++) parent[i] = i;
-
-
-    // The owner sweep walks the point tree inline: a conservative lng/lat box around the cap of radius 2ρᵢ
-    // (reaching every j with ρᵢ + ρⱼ ≥ dist, since ρⱼ ≤ ρᵢ) prunes nodes trig-free, and each leaf is classified
-    // exactly on unit vectors. A circle is dead to later queries once processed or engulfed; `live` counts let
-    // whole dead subtrees be skipped, which matters when most circles get engulfed (96% of the real fixture).
-    // Proper pairs are only recorded here and solved after the sweep, once `covered` is final: about half of
-    // them on real data involve a circle that a later, smaller owner still engulfs.
+    const {n, qlng, lat, rho, cx, cy, cz, cosR, sinR, tree} = state;
     const {nodeBoxes, live, levelOffset, leafItem, leafLng, leafLat, leafNode, B} = tree;
     const topLevel = levelOffset.length - 2;
     const stack = new Int32Array(2 * (topLevel + 1) * B + 2);
-    let cand = new Int32Array(1 << 15); // candidate pairs (i, j)
-    let nc = 0;
+    const minRho = rho[n - 1]; // radii come sorted descending
 
-    /** Mark circle j dead; a node's ancestors only change when its live count drops to zero.
-     *  @param {number} j */
-    const kill = (j) => {
-        let q = leafNode[j];
-        for (let lv = 1; lv <= topLevel; lv++) {
-            if (--live[levelOffset[lv] + q] !== 0) break;
-            q = (q / B) | 0;
+    const covered = new Uint8Array(n);
+    const culled = new Uint8Array(n);
+    let coveredCount = 0;
+
+    // disjoint-set forest over circles (path halving, see dsuFind/dsuUnion)
+    const parent = new Int32Array(n);
+    for (let i = 0; i < n; i++) parent[i] = i;
+
+    // per-node counts of live circles below (`live`), of those already through pass 2 and of its survivors;
+    // a node's ancestors only change when its count leaves or reaches zero
+    const done = new Int32Array(live.length);
+    const kept = new Int32Array(live.length);
+    /** @param {Int32Array} counts @param {number} j @param {number} delta */
+    const count = (counts, j, delta) => {
+        for (let lv = 1, q = leafNode[j]; lv <= topLevel; lv++, q = (q / B) | 0) {
+            const t = levelOffset[lv] + q;
+            counts[t] += delta;
+            if (counts[t] !== (delta > 0 ? 1 : 0)) break;
         }
     };
 
-    for (let i = 0; i < n; i++) {
-        if (covered[i]) continue;
-        kill(i);
-        const xi = cx[i], yi = cy[i], zi = cz[i], cosRi = cosR[i], sinRi = sinR[i];
-        const lngi = qlng[i], lati = lat[i];
+    const box = new Float64Array(6);
+    let found = new Int32Array(256); // search results
+    let nf = 0;
 
-        // query box: the cap's lng half-width is asin(sin ρ / cos φ) unless it reaches a pole; a range
-        // crossing the antimeridian gets a second, wrapped lng range (empty by default)
-        const rho = 2 * r[i] / R;
-        const dLat = rho / RAD * (1 + 1e-9) + 1e-9;
-        const minLat = lati - dLat, maxLat = lati + dLat;
-        let minLng = -Infinity, maxLng = Infinity, minLng2 = 0, maxLng2 = -1;
-        const cosLat = Math.sqrt(xi * xi + yi * yi);
-        const sinRho = Math.sin(rho);
-        if (maxLat < 90 && minLat > -90 && sinRho < cosLat) {
-            const dLng = Math.asin(sinRho / cosLat) / RAD * (1 + 1e-9) + 1e-9;
-            minLng = lngi - dLng; maxLng = lngi + dLng;
-            if (minLng < -180) { minLng2 = minLng + 360; maxLng2 = 180; } else if (maxLng > 180) { minLng2 = -180; maxLng2 = maxLng - 360; }
-        }
-
+    /**
+     * Search around circle c in a conservative lng/lat box around the cap of the given reach, which prunes
+     * nodes trig-free (as do zero `counts`), and classify each leaf exactly on unit vectors.
+     *   ENGULF: flag and kill every later live circle inside c.
+     *   LATER:  collect the later circles properly overlapping c into `found`, stopping past `limit` of them.
+     *   NEAR:   collect the live circles properly overlapping c with centres within the reach.
+     * @param {number} c @param {number} mode @param {number} reach @param {Int32Array} counts @param {number} limit
+     */
+    const search = (c, mode, reach, counts, limit) => {
+        const xc = cx[c], yc = cy[c], zc = cz[c], cosRc = cosR[c], sinRc = sinR[c];
+        const lngc = qlng[c], latc = lat[c];
+        const cosNear = Math.cos(reach);
+        capBox(latc, lngc, Math.sqrt(xc * xc + yc * yc), reach, box);
+        const minLat = box[0], maxLat = box[1], minLng = box[2], maxLng = box[3], minLng2 = box[4], maxLng2 = box[5];
+        nf = 0;
         let sp = 0;
         stack[sp++] = 0;
         stack[sp++] = topLevel;
@@ -217,87 +221,118 @@ function scan(state) {
                 const c1 = Math.min(c0 + B, n);
                 for (let k = c0; k < c1; k++) {
                     const lj = leafLat[k], gj = leafLng[k];
-                    // one branch for the whole box test: its outcome is hard to predict, unlike the separate tests
+                    // one branch for the whole box test: its outcome is hard to predict, unlike separate tests
                     if (+(lj < minLat) | +(lj > maxLat) |
                         (+(gj < minLng) | +(gj > maxLng)) & (+(gj < minLng2) | +(gj > maxLng2))) continue;
-                    const j = leafItem[k];
-                    if (j <= i || covered[j]) continue;
-                    const cij = xi * cx[j] + yi * cy[j] + zi * cz[j];
-                    const cosProd = cosRi * cosR[j];
-                    const sinProd = sinRi * sinR[j];
+                    const o = leafItem[k];
+                    if ((mode === NEAR ? o === c : o <= c) || covered[o]) continue;
+                    const cij = xc * cx[o] + yc * cy[o] + zc * cz[o];
+                    const cosProd = cosRc * cosR[o];
+                    const sinProd = sinRc * sinR[o];
                     if (cij <= cosProd - sinProd) continue;
-                    // engulfed — or an exact duplicate centre, which can round to either branch
-                    if (cij >= cosProd + sinProd || (gj === lngi && lj === lati)) {
-                        covered[j] = 1; coveredCount++; kill(j); continue;
+                    if (mode === ENGULF) {
+                        // engulfed — or an exact duplicate centre, which can round to either branch
+                        if (cij >= cosProd + sinProd || (gj === lngc && lj === latc)) {
+                            covered[o] = 1; coveredCount++; count(live, o, -1);
+                        }
+                    } else if (mode === LATER || cij >= cosNear) {
+                        if (nf === found.length) found = grow32(found, nf * 2);
+                        found[nf++] = o;
+                        if (nf > limit) return;
                     }
-                    if (nc + 2 > cand.length) cand = grow32(cand, cand.length * 2);
-                    cand[nc++] = i; cand[nc++] = j;
                 }
                 continue;
             }
             const base = levelOffset[level - 1];
             const c1 = Math.min(c0 + B, levelOffset[level] - base);
-            for (let c = c0; c < c1; c++) {
-                const t = base + c;
-                if (live[t] === 0) continue;
+            for (let ch = c0; ch < c1; ch++) {
+                const t = base + ch;
+                if (counts[t] === 0) continue;
                 const p = t * 4;
                 const bMinLng = nodeBoxes[p], bMaxLng = nodeBoxes[p + 2];
                 if (+(nodeBoxes[p + 3] < minLat) | +(nodeBoxes[p + 1] > maxLat) |
                     (+(bMaxLng < minLng) | +(bMinLng > maxLng)) & (+(bMaxLng < minLng2) | +(bMinLng > maxLng2))) continue;
-                stack[sp++] = c;
+                stack[sp++] = ch;
                 stack[sp++] = level - 1;
             }
         }
+    };
+
+    for (let c = 0; c < n; c++) if (!covered[c]) search(c, ENGULF, rho[c] - minRho, live, n);
+
+    let pairs = new Int32Array(1 << 12);
+    let np = 0;
+    const width = new Float64Array(SUBSET), subset = new Int32Array(SUBSET);
+    const evKey = new Float64Array(2 * SUBSET), evTag = new Int32Array(2 * SUBSET);
+    const pt = new Float64Array(6);
+    const frame = new Float64Array(5);
+
+    for (let c = n - 1; c >= 0; c--) {
+        if (covered[c]) continue;
+        search(c, LATER, 2 * rho[c], done, DENSE);
+        if (nf > DENSE) {
+            search(c, NEAR, NEAR_REACH * rho[c], live, n);
+            let cull = rimCovered(c);
+            if (!cull && nf > 0 && nf < SUBSET) { // few near neighbours: the circles may be sparser than assumed
+                search(c, NEAR, 2 * NEAR_REACH * rho[c], live, n);
+                cull = rimCovered(c);
+            }
+            if (cull) {
+                culled[c] = 1;
+                for (let a = 0; a < nf; a++) dsuUnion(parent, c, found[a]);
+            }
+            search(c, LATER, 2 * rho[c], cull ? kept : done, n);
+        }
+        for (let a = 0; a < nf; a++) {
+            const o = found[a];
+            if (culled[c] && culled[o]) continue;
+            dsuUnion(parent, c, o);
+            if (np + 2 > pairs.length) pairs = grow32(pairs, pairs.length * 2);
+            pairs[np++] = c; pairs[np++] = o;
+        }
+        count(done, c, 1);
+        if (!culled[c]) count(kept, c, 1);
     }
 
-    // interleaved points (x, y, z) and pairs (i, j, baseId), sized for every candidate; pairCount is the cursor
-    const points = new Float64Array(3 * nc);
-    const pairs = new Int32Array(3 * (nc >> 1));
-    let np = 0; // point count
+    /**
+     * Whether the SUBSET widest intervals that the circles in `found` cover on c's rim leave no gap. Width ranks
+     * by sin ρ_c·cos w = (cos ρ_o − cos ρ_c·cos d) / sin d for half-width w, smaller is wider.
+     * @param {number} c
+     */
+    function rimCovered(c) {
+        if (nf === 0) return false;
+        const xc = cx[c], yc = cy[c], zc = cz[c], cosRc = cosR[c];
+        let m = 0;
+        for (let a = 0; a < nf; a++) {
+            const o = found[a], cij = xc * cx[o] + yc * cy[o] + zc * cz[o];
+            const w = (cosR[o] - cosRc * cij) / Math.sqrt(1 - cij * cij);
+            if (m === SUBSET && w >= width[SUBSET - 1]) continue;
+            let k = m < SUBSET ? m++ : SUBSET - 1; // insertion into the sorted list of the widest so far
+            for (; k > 0 && width[k - 1] > w; k--) { width[k] = width[k - 1]; subset[k] = subset[k - 1]; }
+            width[k] = w; subset[k] = o;
+        }
 
-    for (let c = 0; c < nc; c += 2) {
-        const i = cand[c], j = cand[c + 1]; // i is never engulfed after its own turn: larger circles come first
-        if (covered[j]) continue;
-        const xi = cx[i], yi = cy[i], zi = cz[i], cosRi = cosR[i];
-        const xj = cx[j], yj = cy[j], zj = cz[j], cosRj = cosR[j];
-        const cij = xi * xj + yi * yj + zi * zj; // = cos(angular distance)
-
-        // proper intersection — solve p± = α·cᵢ + β·cⱼ ± γ·n for the two points, n = cᵢ × cⱼ. |n|² = sin²d
-        // comes from the cross product directly, NOT from 1−cij²: for close or small circles cij≈1 and 1−cij²
-        // cancels catastrophically (loses ~8 digits, throwing points hundreds of m off and desyncing the
-        // bearings `arcs` derives from them). The α/β numerators likewise use 1−cosd = sin²d/(1+cosd) (= 2sin²(d/2))
-        // to dodge the same cancellation in cosRᵢ−cij·cosRⱼ. Keeps points on-circle to ~1e-15.
-        const nx = yi * zj - zi * yj;
-        const ny = zi * xj - xi * zj;
-        const nz = xi * yj - yi * xj;
-        const sin2d = nx * nx + ny * ny + nz * nz;
-        const oneMinusCosd = cij > 0 ? sin2d / (1 + cij) : 1 - cij;
-        const alpha = ((cosRi - cosRj) + cosRj * oneMinusCosd) / sin2d;
-        const beta = ((cosRj - cosRi) + cosRi * oneMinusCosd) / sin2d;
-        let g2 = (1 - alpha * alpha - beta * beta - 2 * alpha * beta * cij) / sin2d;
-        if (g2 < 0) g2 = 0;                          // tangency / roundoff guard
-        const gamma = Math.sqrt(g2);
-
-        // mid = α·cᵢ + β·cⱼ ; p± = mid ± γ·n
-        const mx = alpha * xi + beta * xj;
-        const my = alpha * yi + beta * yj;
-        const mz = alpha * zi + beta * zj;
-        const gx = gamma * nx, gy = gamma * ny, gz = gamma * nz;
-
-        // store the pair's two boundary points (p+ = baseId, p− = baseId + 1) and the pair
-        const baseId = np, p = np * 3;
-        points[p] = mx + gx; points[p + 1] = my + gy; points[p + 2] = mz + gz;
-        points[p + 3] = mx - gx; points[p + 4] = my - gy; points[p + 5] = mz - gz;
-        np += 2;
-
-        const q = pairCount * 3;
-        pairs[q] = i; pairs[q + 1] = j; pairs[q + 2] = baseId;
-        pairCount++;
-
-        dsuUnion(parent, i, j); // i and j fall in the same connected component
+        circleFrame(state, c, frame);
+        let depth = 0;
+        for (let a = 0, e = 0; a < m; a++, e += 2) {
+            const o = subset[a], i = c < o ? c : o, j = c < o ? o : c;
+            solvePair(state, i, j, pt, 0);
+            // on i the interval runs p− → p+, on j p+ → p− (see `arcs`)
+            const s = c === i ? 3 : 0, t = 3 - s;
+            const ks = frameKey(frame, pt, s), kt = frameKey(frame, pt, t);
+            evKey[e] = ks; evTag[e] = 0; evKey[e + 1] = kt; evTag[e + 1] = 1;
+            if (ks > kt) depth++;
+        }
+        if (depth === 0) return false;
+        sortEvents(evKey, evTag, 0, 2 * m - 1);
+        for (let e = 0; e < 2 * m; e++) {
+            if (evTag[e] === 0) depth++;
+            else if (--depth === 0) return false;
+        }
+        return true;
     }
 
-    // compact roots → dense component ids over active circles
+    // compact roots → dense component ids over live circles
     const component = new Int32Array(n).fill(-1);
     let componentCount = 0;
     for (let i = 0; i < n; i++) {
@@ -307,54 +342,128 @@ function scan(state) {
         component[i] = component[root];
     }
 
-    return {covered, pairCount, coveredCount, points, pointCount: np, pairs, component, componentCount};
+    return {covered, coveredCount, culled, pairCount: np >> 1, pairs, component, componentCount};
 }
 
 /**
- * Per-circle interval complement → boundary arcs.
+ * Conservative lng/lat box `[minLat, maxLat, minLng, maxLng, minLng2, maxLng2]` around the cap of angular radius D:
+ * the lng half-width is asin(sin D / cos φ) unless the cap reaches a pole; a range crossing the antimeridian gets
+ * a second, wrapped lng range (empty by default).
+ * @param {number} lat @param {number} lng @param {number} cosLat @param {number} D @param {Float64Array} out
+ */
+function capBox(lat, lng, cosLat, D, out) {
+    const dLat = D / RAD * (1 + 1e-9) + 1e-9;
+    const minLat = lat - dLat, maxLat = lat + dLat;
+    let minLng = -Infinity, maxLng = Infinity, minLng2 = 0, maxLng2 = -1;
+    const sinD = Math.sin(D);
+    if (maxLat < 90 && minLat > -90 && sinD < cosLat) {
+        const dLng = Math.asin(sinD / cosLat) / RAD * (1 + 1e-9) + 1e-9;
+        minLng = lng - dLng; maxLng = lng + dLng;
+        if (minLng < -180) { minLng2 = minLng + 360; maxLng2 = 180; } else if (maxLng > 180) { minLng2 = -180; maxLng2 = maxLng - 360; }
+    }
+    out[0] = minLat; out[1] = maxLat; out[2] = minLng; out[3] = maxLng; out[4] = minLng2; out[5] = maxLng2;
+}
+
+/**
+ * Local tangent frame at circle c: east u (z-component identically 0) and north v, `[ux, uy, vx, vy, vz]`.
+ * u × v = c, so increasing θ is CCW seen from outside the sphere, θ = 0 → east.
+ * @param {ReturnType<typeof build>} state @param {number} c @param {Float64Array} out
+ */
+function circleFrame(state, c, out) {
+    const latR = state.lat[c] * RAD, lngR = state.lng[c] * RAD;
+    const cosLat = Math.cos(latR), sinLat = Math.sin(latR);
+    const cosLng = Math.cos(lngR), sinLng = Math.sin(lngR);
+    out[0] = -sinLng; out[1] = cosLng;
+    out[2] = -sinLat * cosLng; out[3] = -sinLat * sinLng; out[4] = cosLat;
+}
+
+/**
+ * Pseudo-angle of the point at `pts[p…p+2]` in a circle's frame.
+ * @param {Float64Array} f frame from `circleFrame` @param {Float64Array} pts @param {number} p
+ */
+function frameKey(f, pts, p) {
+    const px = pts[p], py = pts[p + 1], pz = pts[p + 2];
+    return pseudoAngle(px * f[0] + py * f[1], px * f[2] + py * f[3] + pz * f[4]);
+}
+
+/**
+ * The two intersection points of properly overlapping circles i < j, written to `out[o…o+5]` as p+ then p−:
+ * p± = α·cᵢ + β·cⱼ ± γ·n, n = cᵢ × cⱼ. |n|² = sin²d comes from the cross product directly, NOT from 1−cij²: for
+ * close or small circles cij≈1 and 1−cij² cancels catastrophically (loses ~8 digits, throwing points hundreds
+ * of m off and desyncing the bearings derived from them). The α/β numerators likewise use 1−cosd = sin²d/(1+cosd)
+ * (= 2sin²(d/2)) to dodge the same cancellation in cosRᵢ−cij·cosRⱼ. Keeps points on-circle to ~1e-15.
+ * @param {ReturnType<typeof build>} state @param {number} i @param {number} j
+ * @param {Float64Array} out @param {number} o
+ */
+function solvePair(state, i, j, out, o) {
+    const {cx, cy, cz, cosR} = state;
+    const xi = cx[i], yi = cy[i], zi = cz[i], cosRi = cosR[i];
+    const xj = cx[j], yj = cy[j], zj = cz[j], cosRj = cosR[j];
+    const cij = xi * xj + yi * yj + zi * zj; // = cos(angular distance)
+    const nx = yi * zj - zi * yj;
+    const ny = zi * xj - xi * zj;
+    const nz = xi * yj - yi * xj;
+    const sin2d = nx * nx + ny * ny + nz * nz;
+    const oneMinusCosd = cij > 0 ? sin2d / (1 + cij) : 1 - cij;
+    const alpha = ((cosRi - cosRj) + cosRj * oneMinusCosd) / sin2d;
+    const beta = ((cosRj - cosRi) + cosRi * oneMinusCosd) / sin2d;
+    let g2 = (1 - alpha * alpha - beta * beta - 2 * alpha * beta * cij) / sin2d;
+    if (g2 < 0) g2 = 0;                          // tangency / roundoff guard
+    const gamma = Math.sqrt(g2);
+    const mx = alpha * xi + beta * xj;
+    const my = alpha * yi + beta * yj;
+    const mz = alpha * zi + beta * zj;
+    const gx = gamma * nx, gy = gamma * ny, gz = gamma * nz;
+    out[o] = mx + gx; out[o + 1] = my + gy; out[o + 2] = mz + gz;
+    out[o + 3] = mx - gx; out[o + 4] = my - gy; out[o + 5] = mz - gz;
+}
+
+/**
+ * Per-circle interval complement → boundary arcs, for the circles `scan` neither engulfed nor culled.
  *
- * Each proper pair `(i, j)` from `scan` covers a single angular interval on circle `i` (the part of `∂i`
- * inside disk `j`) and, symmetrically, one on circle `j`, bounded by the pair's two intersection points.
- * Unioning all covered intervals on a circle and taking the complement gives its surviving boundary arcs; each
- * arc endpoint is an intersection point, referenced by its stable ID so `stitch` joins arcs by ID.
+ * Each recorded pair `(i, j)` covers a single angular interval on circle `i` (the part of `∂i` inside disk `j`)
+ * and, symmetrically, one on circle `j`, bounded by the pair's two intersection points. Unioning all covered
+ * intervals on a circle and taking the complement gives its surviving boundary arcs; each arc endpoint is an
+ * intersection point, referenced by its stable ID (a pair's p+ and p− get consecutive IDs) so `stitch` joins
+ * arcs by ID.
  *
  * The union/complement is a circular depth sweep over the endpoints' bearings in the circle's local frame:
  * +1 at each covered interval's CCW start, −1 at its end; boundary arcs are the maximal runs where depth
  * returns to 0, seeded with the number of intervals straddling the seam (−π). The sweep orders events by a
  * cheap monotone pseudo-angle; the exact bearing `θ(p) = atan2(p·v, p·u)` is computed only for the endpoints
- * of emitted arcs.
+ * of emitted arcs. Orientation needs no geometry: with p± = mid ± γn and n = cᵢ × cⱼ, the CCW tangent of ∂i at
+ * its point deepest inside j is ∝ n, so i's interval runs p− → p+; on j it is ∝ −n, so p+ → p−.
  *
- *   - active circle, no proper neighbors → one full-circle arc (startId = −1)
- *   - active circle fully covered by ≥2 neighbors jointly → zero arcs
- *   - engulfed (`covered`) circle → skipped
+ *   - no recorded pairs → one full-circle arc (startId = −1)
+ *   - fully covered by its neighbours jointly → zero arcs
  *
  * @param {ReturnType<typeof build>} state
- * @param {{covered: Uint8Array, coveredCount: number, pairCount: number, points: Float64Array,
+ * @param {{covered: Uint8Array, coveredCount: number, culled: Uint8Array, pairCount: number,
  *   pairs: Int32Array}} scanResult
  */
 function arcs(state, scanResult) {
-    const {n, lng, lat} = state;
-    const {covered, coveredCount, pairCount, points, pairs} = scanResult;
+    const {n} = state;
+    const {covered, coveredCount, culled, pairCount, pairs} = scanResult;
 
-    // Lay each circle's covered intervals out contiguously as (start, end) event pairs, tagged pointId << 1 |
-    // isEnd. Orientation needs no geometry: with p± = mid ± γn and n = cᵢ × cⱼ, the CCW tangent of ∂i at its
-    // point deepest inside j is ∝ cᵢ × cⱼ = n, so i's interval runs p− → p+; on j it is ∝ −n, so p+ → p−.
+    // each sweeping circle's pairs as pair index << 1 | side (0: it is the pair's i, 1: its j)
     const off = new Int32Array(n + 1);
-    for (let pi = 0; pi < pairCount; pi++) { off[pairs[pi * 3] + 1] += 2; off[pairs[pi * 3 + 1] + 1] += 2; }
-    for (let c = 0; c < n; c++) off[c + 1] += off[c];
-    const E = off[n];
-    const evKey = new Float64Array(E);
-    const evTag = new Int32Array(E);
-    const cursor = off.slice(0, n);
-    for (let pi = 0; pi < pairCount; pi++) {
-        const q = pi * 3;
-        const i = pairs[q], j = pairs[q + 1], id = pairs[q + 2] << 1;
-        let k = cursor[i]; evTag[k] = id + 2; evTag[k + 1] = id | 1; cursor[i] = k + 2;
-        k = cursor[j]; evTag[k] = id; evTag[k + 1] = (id + 2) | 1; cursor[j] = k + 2;
+    for (let e = 0; e < 2 * pairCount; e++) if (!culled[pairs[e]]) off[pairs[e] + 1]++;
+    let maxDegree = 0;
+    for (let c = 0; c < n; c++) {
+        if (off[c + 1] > maxDegree) maxDegree = off[c + 1];
+        off[c + 1] += off[c];
     }
+    const adj = new Int32Array(off[n]);
+    const cursor = off.slice(0, n);
+    for (let e = 0; e < 2 * pairCount; e++) if (!culled[pairs[e]]) adj[cursor[pairs[e]]++] = e;
 
-    // every arc either is a full circle or ends at a distinct interval start, so this many always suffice
-    const cap = (E >> 1) + n;
+    const points = new Float64Array(6 * pairCount);
+    for (let pi = 0; pi < pairCount; pi++) solvePair(state, pairs[2 * pi], pairs[2 * pi + 1], points, 6 * pi);
+
+    // Every arc is a full circle or ends at a distinct interval start, and Euler bounds a planar arrangement at
+    // 6·active − 12 arcs. A count past the cap drops its writes, but then also fails the bound check below.
+    const active = n - coveredCount;
+    const cap = Math.min(off[n] + active, 6 * active);
     const arcCircle = new Int32Array(cap);
     const arcThetaStart = new Float64Array(cap);
     const arcThetaEnd = new Float64Array(cap);
@@ -362,13 +471,11 @@ function arcs(state, scanResult) {
     const arcEndId = new Int32Array(cap);
     let arcCount = 0;
 
-    // local tangent frame of the current circle: east u, north v, u × v = c so increasing θ is CCW seen from
-    // outside the sphere, θ = 0 → east. East is horizontal, so its z-component is identically 0.
-    let eux = 0, euy = 0, nvx = 0, nvy = 0, nvz = 0;
+    const frame = new Float64Array(5);
     /** @param {number} id */
     const theta = (id) => {
         const p = id * 3, px = points[p], py = points[p + 1], pz = points[p + 2];
-        return Math.atan2(px * nvx + py * nvy + pz * nvz, px * eux + py * euy);
+        return Math.atan2(px * frame[2] + py * frame[3] + pz * frame[4], px * frame[0] + py * frame[1]);
     };
     /** @param {number} c @param {number} sId @param {number} eId */
     const pushArc = (c, sId, eId) => {
@@ -378,35 +485,35 @@ function arcs(state, scanResult) {
         arcStartId[arcCount] = sId; arcEndId[arcCount] = eId; arcCount++;
     };
 
-    for (let c = 0; c < n; c++) {
-        if (covered[c]) continue;
-        const lo = off[c], hi = off[c + 1];
+    // events (start, end) per interval, tagged pointId << 1 | isEnd
+    const evKey = new Float64Array(2 * maxDegree);
+    const evTag = new Int32Array(2 * maxDegree);
 
-        if (lo === hi) { // active, no proper neighbors → whole circle is one arc
+    for (let c = 0; c < n; c++) {
+        if (covered[c] || culled[c]) continue;
+        const lo = off[c], hi = off[c + 1];
+        if (lo === hi) { // no proper neighbors → whole circle is one arc
             pushArc(c, -1, -1);
             continue;
         }
-
-        const latR = lat[c] * RAD, lngR = lng[c] * RAD;
-        const cosLat = Math.cos(latR), sinLat = Math.sin(latR);
-        const cosLng = Math.cos(lngR), sinLng = Math.sin(lngR);
-        eux = -sinLng; euy = cosLng;
-        nvx = -sinLat * cosLng; nvy = -sinLat * sinLng; nvz = cosLat;
+        circleFrame(state, c, frame);
 
         let depth = 0; // starts as the number of intervals wrapping the seam
-        for (let a = lo; a < hi; a++) {
-            const p = (evTag[a] >> 1) * 3;
-            const px = points[p], py = points[p + 1], pz = points[p + 2];
-            evKey[a] = pseudoAngle(px * eux + py * euy, px * nvx + py * nvy + pz * nvz);
+        const len = 2 * (hi - lo);
+        for (let a = lo, e = 0; a < hi; a++, e += 2) {
+            const side = adj[a] & 1, base = adj[a] & ~1; // a pair's points are IDs 2·pi (p+) and 2·pi + 1 (p−)
+            const s = base + 1 - side, t = base + side;
+            evTag[e] = s << 1; evTag[e + 1] = t << 1 | 1;
+            const ks = frameKey(frame, points, s * 3), kt = frameKey(frame, points, t * 3);
+            evKey[e] = ks; evKey[e + 1] = kt;
+            if (ks > kt) depth++;
         }
-        for (let a = lo; a < hi; a += 2) if (evKey[a] > evKey[a + 1]) depth++;
-
-        sortEvents(evKey, evTag, lo, hi - 1);
+        sortEvents(evKey, evTag, 0, len - 1);
 
         // sweep: boundary arcs are runs where coverage depth is 0
         let gapId = -1, haveGap = false;   // a boundary arc opened (coverage hit 0)
         let seamId = -1, haveSeam = false; // the start closing the seam-wrapping arc
-        for (let a = lo; a < hi; a++) {
+        for (let a = 0; a < len; a++) {
             const tag = evTag[a];
             if ((tag & 1) === 0) {
                 if (depth === 0) {
@@ -432,10 +539,9 @@ function arcs(state, scanResult) {
 
     // planar arrangement bound: the union boundary has ≤ 6·active − 12 arcs (Euler, active ≥ 3).
     // Exceeding it means the arc sweep produced spurious arcs — an internal-consistency bug.
-    const active = n - coveredCount;
     if (active >= 3 && arcCount > 6 * active - 12) throw new Error('Arc count exceeds the planar 6n−12 bound.');
 
-    return {arcCount, arcCircle, arcThetaStart, arcThetaEnd, arcStartId, arcEndId};
+    return {points, pointCount: 2 * pairCount, arcCount, arcCircle, arcThetaStart, arcThetaEnd, arcStartId, arcEndId};
 }
 
 /**
@@ -506,16 +612,15 @@ function sortEvents(key, tag, lo, hi) {
  * circles jointly covered, so the union is the whole sphere: it gets a single empty ring.
  *
  * @param {ReturnType<typeof build>} state
- * @param {{points: Float64Array, pointCount: number, component: Int32Array,
- *   componentCount: number}} scanResult
- * @param {{arcCount: number, arcCircle: Int32Array, arcThetaStart: Float64Array,
- *   arcThetaEnd: Float64Array, arcStartId: Int32Array, arcEndId: Int32Array}} arcResult
+ * @param {{component: Int32Array, componentCount: number}} scanResult
+ * @param {{points: Float64Array, pointCount: number, arcCount: number, arcCircle: Int32Array,
+ *   arcThetaStart: Float64Array, arcThetaEnd: Float64Array, arcStartId: Int32Array, arcEndId: Int32Array}} arcResult
  * @returns {Topology}
  */
 function stitch(state, scanResult, arcResult) {
     const {lng, lat, r, cx, cy, cz, cosR} = state;
-    const {points, pointCount, component, componentCount} = scanResult;
-    const {arcCount, arcCircle, arcThetaStart, arcThetaEnd, arcStartId, arcEndId} = arcResult;
+    const {component, componentCount} = scanResult;
+    const {points, pointCount, arcCount, arcCircle, arcThetaStart, arcThetaEnd, arcStartId, arcEndId} = arcResult;
 
     // Resolve the end→start handoff by point ID: the arc starting at each intersection point.
     const arcByStartId = new Int32Array(pointCount).fill(-1);

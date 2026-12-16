@@ -4,6 +4,7 @@
 // topology) and `geojson()` (sampled GeoJSON) — never against internal pipeline state. Two layers:
 //   • the real OpenCelliD fixture (~23k disks) — topology shape, a golden area snapshot, GeoJSON
 //     well-formedness, and the independent membership-oracle check;
+//   • dense synthetic spirals (equal and mixed radii, with holes and an island) and a sparse one;
 //   • hand-built synthetic cases with known topology, run in microseconds.
 //
 // Cheap structural invariants (every ring closes, every arc consumed once, arc count ≤ 6n−12) are no longer
@@ -19,6 +20,7 @@ import {readFileSync} from 'node:fs';
 import Flatbush from 'flatbush';
 import {within} from 'geoflatbush';
 import {CircleUnion} from '../index.js';
+import {spiral} from './fixtures/spiral.js';
 
 const RAD = Math.PI / 180;
 const R = 6371; // mean Earth radius, km
@@ -126,6 +128,58 @@ test('real fixture — GeoJSON is well-formed', () => {
             }
         }
     }
+});
+
+// --- dense equal-radius layouts: nothing is engulfed, so nearly every circle is skipped by rim culling ---
+
+/** The spiral with a few circular voids punched out (holes walled by culled circles), plus a tiny island. */
+function spiralWithVoids(n, stepKm, radiusKm) {
+    const s = spiral(n, stepKm, radiusKm);
+    const voids = [];
+    for (let a = 0; a < 6; a++) {
+        const d = 0.35 + 0.1 * a, t = a * 2.4;
+        voids.push([32.13 + d * Math.cos(t) / 0.64, 50.02 + d * Math.sin(t), 0.16]);
+    }
+    const lng = [], lat = [], r = [];
+    for (let i = 0; i < n; i++) {
+        if (voids.some(([x, y, d]) => Math.hypot((s.lng[i] - x) * 0.64, s.lat[i] - y) < d)) continue;
+        lng.push(s.lng[i]); lat.push(s.lat[i]); r.push(radiusKm);
+    }
+    lng.push(voids[2][0]); lat.push(voids[2][1]); r.push(1);
+    return {lng, lat, r};
+}
+
+test('dense spiral → one disk, membership oracle', () => {
+    const {lng, lat, r} = spiral(3000, 5, 15);
+    const u = union(lng, lat, r);
+    assert.equal(u.components, 1);
+    assert.equal(u.holes, 0);
+    assertCheck(checkTopology(u.input, u.arcs, {rimN: 64}));
+});
+
+test('dense spiral with voids → holes and an island, membership oracle', () => {
+    const {lng, lat, r} = spiralWithVoids(4000, 5, 15);
+    const u = union(lng, lat, r);
+    assert.equal(u.components, 2);
+    assert.equal(u.holes, 6);
+    assertCheck(checkTopology(u.input, u.arcs, {rimN: 64}));
+});
+
+test('dense spiral, mixed radii → membership oracle', () => {
+    const {lng, lat, r} = spiral(3000, 4, 1);
+    for (let i = 0; i < r.length; i++) r[i] = i % 10 === 0 ? 30 : 6 + (i % 5);
+    const u = union(lng, lat, r);
+    assert.equal(u.components, 1);
+    assert.equal(u.holes, 0);
+    assertCheck(checkTopology(u.input, u.arcs, {rimN: 64}));
+});
+
+test('sparse spiral → a lattice of holes, membership oracle', () => {
+    const {lng, lat, r} = spiral(1500, 20, 12);
+    const u = union(lng, lat, r);
+    assert.equal(u.components, 1);
+    assert.equal(u.holes, 1900);
+    assertCheck(checkTopology(u.input, u.arcs, {rimN: 64}));
 });
 
 // --- synthetic cases: known topology, oracle on every one, all instant ---
